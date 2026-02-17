@@ -9,10 +9,6 @@
 
 > **Vision-R1** is an open-source implementation of visual chain-of-thought reasoning using Group Relative Policy Optimization (GRPO). It trains vision-language models to generate explicit, structured reasoning traces for visual math problems, achieving state-of-the-art results on geometry reasoning tasks.
 
-<p align="center">
-  <img width="800" alt="Vision-R1 Architecture" src="https://via.placeholder.com/800x400?text=Vision-R1+Architecture:+SFT+%E2%86%92+GRPO+Training+Pipeline">
-</p>
-
 ---
 
 ## Table of Contents
