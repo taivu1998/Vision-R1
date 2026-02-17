@@ -1,0 +1,51 @@
+# Vision-R1 SFT Training Configuration
+# Supervised Fine-Tuning for Visual Chain-of-Thought
+
+system:
+  seed: 42
+  project_name: "vision-r1-sft"
+
+model:
+  name: "Qwen/Qwen2.5-VL-7B-Instruct"
+  use_lora: true
+  lora_r: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+data:
+  train_path: "data/processed/geometry3k_train.jsonl"
+  eval_path: "data/processed/geometry3k_val.jsonl"
+  max_samples: null  # Set to integer for debugging
+
+training:
+  output_dir: "checkpoints/vision-r1-sft"
+  learning_rate: 2.0e-5
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  num_train_epochs: 3
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  logging_steps: 10
+  save_steps: 500
+  eval_steps: 500
+  save_total_limit: 3
+  fp16: false
+  bf16: true
+  dataloader_num_workers: 4
+  remove_unused_columns: false
+  report_to: "wandb"
+  max_seq_length: 2048
+
+generation:
+  max_new_tokens: 1024
+  do_sample: false
+  temperature: 1.0
+  top_p: 1.0

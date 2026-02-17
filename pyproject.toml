@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vision-r1"
+version = "0.1.0"
+description = "Inducing System 2 Spatial Reasoning in VLMs via GRPO"
+authors = [{name = "Research Engineer", email = "engineer@example.com"}]
+requires-python = ">=3.10"
+
+[tool.black]
+line-length = 100

@@ -1,0 +1,45 @@
+# Core dependencies
+torch>=2.4.0
+numpy>=1.24.0
+transformers>=4.45.0
+accelerate>=0.34.0
+peft>=0.12.0
+trl>=0.12.0
+bitsandbytes>=0.43.0
+
+# Vision & Qwen specific
+qwen_vl_utils
+Pillow>=10.0.0
+
+# Optional: vLLM for faster inference (requires CUDA)
+# vllm>=0.6.3
+
+# Math verification
+sympy>=1.12
+math_verify
+
+# Data & Config
+scipy
+pandas
+pyyaml
+tqdm
+
+# Logging & Tracking
+wandb
+
+# Evaluation & Analysis
+matplotlib
+seaborn
+scikit-learn
+
+# Demo
+gradio>=4.0.0
+
+# Testing
+pytest>=7.0.0
+pytest-cov
+
+# Code quality
+black
+isort
+flake8
