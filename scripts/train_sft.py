@@ -1,32 +1,24 @@
 """
 Supervised Fine-Tuning (SFT) Script for Vision-R1.
-
-This script performs Phase 1 training: teaching the model to generate
-Chain-of-Thought reasoning traces in the correct format.
 """
 
-import sys
 import os
+import sys
 from functools import partial
-
-import torch
-from transformers import TrainingArguments, Trainer
-from trl import SFTTrainer, SFTConfig
 
 # Add project root to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.config_parser import ConfigParser
-from src.model import load_model_and_processor
 from src.dataset import VisualReasoningDataset, qwen_sft_collator
-from src.utils import seed_everything, setup_logger, count_parameters
+from src.model import load_model_and_processor
+from src.utils import count_parameters, seed_everything, setup_logger
 
 
 def main():
-    # 1. Setup
     config = ConfigParser.parse_args(default_config_path="configs/sft_config.yaml")
+    from trl import SFTConfig, SFTTrainer
 
-    # Create output directory
     os.makedirs(config["training"]["output_dir"], exist_ok=True)
 
     logger = setup_logger(
@@ -34,33 +26,29 @@ def main():
     )
     seed_everything(config["system"]["seed"])
 
-    logger.info(f"Initializing SFT training with config: {config}")
+    logger.info("Initializing SFT training with config: %s", config)
 
-    # 2. Model & Processor
-    logger.info(f"Loading model: {config['model']['name']}")
     model, processor = load_model_and_processor(
         config["model"]["name"],
         use_lora=config["model"]["use_lora"],
         lora_config=config["model"],
     )
 
-    # Log parameter counts
     param_info = count_parameters(model)
     logger.info(
-        f"Model parameters - Total: {param_info['total']:,}, "
-        f"Trainable: {param_info['trainable']:,} "
-        f"({param_info['percentage']:.2f}%)"
+        "Model parameters - Total: %s, Trainable: %s (%.2f%%)",
+        f"{param_info['total']:,}",
+        f"{param_info['trainable']:,}",
+        param_info["percentage"],
     )
 
-    # 3. Dataset
-    logger.info(f"Loading training data from: {config['data']['train_path']}")
     train_dataset = VisualReasoningDataset(
         data_path=config["data"]["train_path"],
         processor=processor,
         mode="sft",
         max_samples=config["data"].get("max_samples"),
     )
-    logger.info(f"Training samples: {len(train_dataset)}")
+    logger.info("Training samples: %s", len(train_dataset))
 
     eval_dataset = None
     if config["data"].get("eval_path") and os.path.exists(config["data"]["eval_path"]):
@@ -70,9 +58,8 @@ def main():
             mode="sft",
             max_samples=config["data"].get("max_samples"),
         )
-        logger.info(f"Evaluation samples: {len(eval_dataset)}")
+        logger.info("Evaluation samples: %s", len(eval_dataset))
 
-    # 4. Training Arguments
     training_args = SFTConfig(
         output_dir=config["training"]["output_dir"],
         learning_rate=float(config["training"]["learning_rate"]),
@@ -98,7 +85,6 @@ def main():
         metric_for_best_model="eval_loss" if eval_dataset else None,
     )
 
-    # 5. Initialize SFTTrainer
     trainer = SFTTrainer(
         model=model,
         processing_class=processor,
@@ -108,18 +94,15 @@ def main():
         data_collator=partial(qwen_sft_collator, processor=processor),
     )
 
-    # 6. Train
-    logger.info("Starting SFT Training...")
+    logger.info("Starting SFT training...")
     trainer.train()
 
-    # 7. Save
     logger.info("Saving model...")
     trainer.save_model(os.path.join(config["training"]["output_dir"], "final"))
     ConfigParser.save_yaml(
         config, os.path.join(config["training"]["output_dir"], "final_config.yaml")
     )
-
-    logger.info("SFT Training complete!")
+    logger.info("SFT training complete!")
 
 
 if __name__ == "__main__":

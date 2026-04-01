@@ -1,26 +1,35 @@
 """
 Inference Script for Vision-R1.
-
-Supports:
-- Single image inference
-- Best-of-N sampling with majority voting
-- Flexible device selection (CUDA, MPS, CPU)
 """
 
-import sys
-import os
 import argparse
-from typing import List, Optional
+import os
+import sys
+from typing import Optional
 
 import torch
-from peft import PeftModel, PeftConfig
-from PIL import Image
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.model import load_model_and_processor
-from src.rewards import extract_boxed_content
+from src.generation import build_processor_inputs, decode_generated_tokens, load_image
+from src.model import load_peft_checkpoint
+from src.prompting import build_prompt_text
+from src.rewards import extract_answer_content, normalize_answer
 from src.utils import get_device, majority_vote
+
+
+def _select_majority_voted_output(outputs):
+    answers = [extract_answer_content(output) for output in outputs]
+    valid_answers = [answer for answer in answers if answer is not None]
+    if not valid_answers:
+        return outputs[0], None
+
+    voted_answer = majority_vote(valid_answers)
+    voted_answer_normalized = normalize_answer(voted_answer)
+    for output, answer in zip(outputs, answers):
+        if normalize_answer(answer) == voted_answer_normalized:
+            return output, voted_answer
+    return outputs[0], voted_answer
 
 
 def inference(
@@ -35,76 +44,33 @@ def inference(
     """
     Run inference using the Vision-R1 model.
 
-    Args:
-        image_path: Path to the input image
-        question: Question about the image
-        checkpoint_path: Path to model checkpoint
-        n_samples: Number of samples for majority voting (1 = greedy)
-        temperature: Sampling temperature
-        max_new_tokens: Maximum tokens to generate
-        device: Device to use (auto-detected if None)
-
     Returns:
-        Model response string
+        The selected model response string.
     """
-    # Device selection
-    if device is None:
-        device = get_device()
-    else:
-        device = torch.device(device)
+    resolved_device = get_device() if device is None else torch.device(device)
+    print(f"Using device: {resolved_device}")
 
-    print(f"Using device: {device}")
-
-    # 1. Load Base Model & Adapters
     print(f"Loading checkpoint from {checkpoint_path}...")
-    peft_config = PeftConfig.from_pretrained(checkpoint_path)
-    model, processor = load_model_and_processor(
-        peft_config.base_model_name_or_path,
-        use_lora=False,
-        device_map="auto" if str(device) == "cuda" else None
+    model, processor, resolved_device = load_peft_checkpoint(
+        checkpoint_path, device=resolved_device
     )
 
-    model = PeftModel.from_pretrained(model, checkpoint_path)
-    if str(device) != "cuda":  # device_map="auto" handles CUDA placement
-        model = model.to(device)
-    model.eval()
-
-    # 2. Prepare Inputs
-    messages = [
-        {
-            "role": "system",
-            "content": """You are a visual reasoning assistant. When solving problems:
-1. First, parse the visual information in <visual_parse> tags
-2. Think through the problem step-by-step in <think> tags
-3. Provide your final answer in \\boxed{} or <answer> tags
-
-Be precise and show your reasoning clearly."""
-        },
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": image_path},
-                {"type": "text", "text": question},
-            ],
-        }
-    ]
-
-    # Apply template and generate inputs
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    text += "<think>"  # Prime for reasoning
-
-    image = Image.open(image_path).convert("RGB")
-    inputs = processor(
-        text=[text],
+    prompt_text = build_prompt_text(
+        processor,
+        question,
+        image_reference=image_path,
+        prime_thinking=True,
+    )
+    image = load_image(image_path, strict=True)
+    inputs = build_processor_inputs(
+        processor,
+        texts=[prompt_text],
         images=[image],
-        padding=True,
-        return_tensors="pt",
-    ).to(device)
+        device=resolved_device,
+    )
 
-    # 3. Generate (with optional Best-of-N)
     all_outputs = []
     print(f"Generating {n_samples} sample(s)...")
-
     for i in range(n_samples):
         with torch.no_grad():
             generated_ids = model.generate(
@@ -115,30 +81,22 @@ Be precise and show your reasoning clearly."""
                 pad_token_id=processor.tokenizer.pad_token_id,
             )
 
-        # 4. Decode
-        generated_ids_trimmed = generated_ids[:, inputs.input_ids.shape[1]:]
-        output_text = processor.batch_decode(
-            generated_ids_trimmed,
-            skip_special_tokens=True,
-            clean_up_tokenization_spaces=False
+        output_text = decode_generated_tokens(
+            processor, generated_ids, inputs.input_ids.shape[1]
         )[0]
-
         full_output = "<think>" + output_text
         all_outputs.append(full_output)
 
         if n_samples > 1:
-            answer = extract_boxed_content(full_output)
-            print(f"  Sample {i+1}: {answer if answer else '[no answer found]'}")
+            answer = extract_answer_content(full_output)
+            print(f"  Sample {i + 1}: {answer if answer else '[no answer found]'}")
 
-    # 5. Apply majority voting if multiple samples
     if n_samples > 1:
-        answers = [extract_boxed_content(out) for out in all_outputs]
-        answers = [a for a in answers if a is not None]
-        if answers:
-            voted_answer = majority_vote(answers)
+        selected_output, voted_answer = _select_majority_voted_output(all_outputs)
+        if voted_answer is not None:
             print(f"\nMajority Vote Answer: {voted_answer}")
+        return selected_output
 
-    # Return the first (or best) output
     return all_outputs[0]
 
 
@@ -147,14 +105,21 @@ def main():
     parser.add_argument("--image", required=True, help="Path to input image")
     parser.add_argument("--question", required=True, help="Question about the image")
     parser.add_argument("--checkpoint", required=True, help="Path to model checkpoint")
-    parser.add_argument("--n_samples", type=int, default=1,
-                        help="Number of samples for majority voting")
-    parser.add_argument("--temperature", type=float, default=0.6,
-                        help="Sampling temperature")
-    parser.add_argument("--max_tokens", type=int, default=1024,
-                        help="Maximum tokens to generate")
-    parser.add_argument("--device", type=str, default=None,
-                        help="Device to use (cuda, mps, cpu)")
+    parser.add_argument(
+        "--n_samples",
+        type=int,
+        default=1,
+        help="Number of samples for majority voting",
+    )
+    parser.add_argument(
+        "--temperature", type=float, default=0.6, help="Sampling temperature"
+    )
+    parser.add_argument(
+        "--max_tokens", type=int, default=1024, help="Maximum tokens to generate"
+    )
+    parser.add_argument(
+        "--device", type=str, default=None, help="Device to use (cuda, mps, cpu)"
+    )
     args = parser.parse_args()
 
     output = inference(
@@ -173,8 +138,7 @@ def main():
     print(output)
     print("=" * 60)
 
-    # Extract and highlight the answer
-    answer = extract_boxed_content(output)
+    answer = extract_answer_content(output)
     if answer:
         print(f"\nFinal Answer: {answer}")
 

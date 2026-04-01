@@ -8,31 +8,30 @@ Supports:
 - Thinking length vs accuracy analysis
 """
 
-import sys
-import os
-import json
 import argparse
-from typing import List, Dict, Any, Optional
-from collections import defaultdict
-from tqdm import tqdm
+import os
+import sys
+from typing import Any, Dict, List, Optional
 
 import torch
-from PIL import Image
+from tqdm import tqdm
 
 # Add project root to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.model import load_model_and_processor
-from src.dataset import VisualReasoningDataset, BlindBaselineDataset
-from src.rewards import VisionRewards, extract_boxed_content
+from src.dataset import BlindBaselineDataset, VisualReasoningDataset
+from src.generation import build_processor_inputs, decode_generated_tokens, load_image
+from src.model import load_peft_checkpoint
+from src.prompting import build_prompt_text
+from src.rewards import answers_match, extract_answer_content
 from src.utils import (
+    compute_pass_at_k,
+    get_device,
+    get_timestamp,
+    majority_vote,
+    save_json,
     seed_everything,
     setup_logger,
-    get_device,
-    majority_vote,
-    compute_pass_at_k,
-    save_json,
-    get_timestamp,
 )
 
 
@@ -49,7 +48,7 @@ class VisionR1Evaluator:
     ):
         self.model = model
         self.processor = processor
-        self.device = device
+        self.device = torch.device(device)
         self.temperature = temperature
         self.max_new_tokens = max_new_tokens
         self.model.eval()
@@ -62,53 +61,31 @@ class VisionR1Evaluator:
         use_blind: bool = False,
     ) -> str:
         """Generate a single response for a given image and question."""
-        # Load image
-        if use_blind:
-            image = Image.new("RGB", (224, 224), color="black")
-        else:
-            image = Image.open(image_path).convert("RGB")
-
-        # Build messages
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": image_path},
-                    {"type": "text", "text": question},
-                ],
-            }
-        ]
-
-        # Apply chat template
-        text = self.processor.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
+        image = load_image(image_path, use_blind_baseline=use_blind)
+        prompt_text = build_prompt_text(
+            self.processor,
+            question,
+            image_reference=image_path,
+            prime_thinking=True,
         )
-        text += "<think>"  # Prime for reasoning
-
-        # Process inputs
-        inputs = self.processor(
-            text=[text],
+        inputs = build_processor_inputs(
+            self.processor,
+            texts=[prompt_text],
             images=[image],
-            padding=True,
-            return_tensors="pt",
-        ).to(self.device)
+            device=self.device,
+        )
 
-        # Generate
         generated_ids = self.model.generate(
             **inputs,
             max_new_tokens=self.max_new_tokens,
             temperature=self.temperature,
-            do_sample=True if self.temperature > 0 else False,
+            do_sample=self.temperature > 0,
+            pad_token_id=self.processor.tokenizer.pad_token_id,
         )
 
-        # Decode
-        generated_ids_trimmed = generated_ids[:, inputs.input_ids.shape[1] :]
-        output = self.processor.batch_decode(
-            generated_ids_trimmed,
-            skip_special_tokens=True,
-            clean_up_tokenization_spaces=False,
+        output = decode_generated_tokens(
+            self.processor, generated_ids, inputs.input_ids.shape[1]
         )[0]
-
         return "<think>" + output
 
     def generate_n_samples(
@@ -119,27 +96,14 @@ class VisionR1Evaluator:
         use_blind: bool = False,
     ) -> List[str]:
         """Generate N samples for majority voting (Test-Time Compute)."""
-        samples = []
-        for _ in range(n):
-            response = self.generate_single(image_path, question, use_blind)
-            samples.append(response)
-        return samples
+        return [
+            self.generate_single(image_path, question, use_blind=use_blind)
+            for _ in range(n)
+        ]
 
     def extract_answer(self, response: str) -> Optional[str]:
         """Extract the final answer from a model response."""
-        # Try boxed first
-        answer = extract_boxed_content(response)
-        if answer:
-            return answer
-
-        # Try answer tags
-        import re
-
-        match = re.search(r"<answer>(.*?)</answer>", response, re.DOTALL)
-        if match:
-            return match.group(1).strip()
-
-        return None
+        return extract_answer_content(response)
 
     def evaluate_dataset(
         self,
@@ -149,22 +113,12 @@ class VisionR1Evaluator:
         save_predictions: bool = True,
         output_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Evaluate model on a dataset.
-
-        Args:
-            dataset: Dataset to evaluate on
-            n_samples: Number of samples per problem (for Pass@N)
-            use_blind: Whether to use blind baseline (black images)
-            save_predictions: Whether to save detailed predictions
-            output_path: Path to save results
-
-        Returns:
-            Dictionary with evaluation metrics
-        """
+        """Evaluate the model on a dataset."""
+        selection_strategy = "majority_vote" if n_samples > 1 else "first_sample"
         results = {
             "correct": 0,
             "total": 0,
+            "selection_strategy": selection_strategy,
             "predictions": [],
             "thinking_lengths": [],
             "per_problem_results": [],
@@ -176,22 +130,21 @@ class VisionR1Evaluator:
             question = item["question"]
             ground_truth = str(item["answer"]).strip()
 
-            # Generate samples
             responses = self.generate_n_samples(
-                image_path, question, n_samples, use_blind
+                image_path, question, n=n_samples, use_blind=use_blind
             )
 
-            # Extract answers and check correctness
             sample_results = []
+            extracted_answers = []
             for response in responses:
                 predicted = self.extract_answer(response)
-                is_correct = self._check_correctness(predicted, ground_truth)
+                extracted_answers.append(predicted)
+                is_correct = answers_match(predicted, ground_truth)
                 sample_results.append(is_correct)
 
-                # Track thinking length
                 think_match = response.find("</think>")
                 if think_match > 0:
-                    think_content = response[7:think_match]  # After <think>
+                    think_content = response[7:think_match]
                     results["thinking_lengths"].append(
                         {
                             "length": len(think_content),
@@ -202,43 +155,40 @@ class VisionR1Evaluator:
 
             results["per_problem_results"].append(sample_results)
 
-            # For Pass@1, use first sample
-            # For majority voting, use most common answer
             if n_samples == 1:
+                selected_answer = extracted_answers[0]
                 final_correct = sample_results[0]
             else:
-                # Majority voting
-                answers = [self.extract_answer(r) for r in responses]
-                answers = [a for a in answers if a is not None]
-                if answers:
-                    voted_answer = majority_vote(answers)
-                    final_correct = self._check_correctness(voted_answer, ground_truth)
+                valid_answers = [answer for answer in extracted_answers if answer is not None]
+                if valid_answers:
+                    selected_answer = majority_vote(valid_answers)
+                    final_correct = answers_match(selected_answer, ground_truth)
                 else:
+                    selected_answer = None
                     final_correct = False
 
             if final_correct:
                 results["correct"] += 1
             results["total"] += 1
 
-            # Store prediction details
             if save_predictions:
                 results["predictions"].append(
                     {
                         "idx": idx,
                         "question": question,
                         "ground_truth": ground_truth,
-                        "responses": responses[:3],  # Save first 3 for space
-                        "predicted": self.extract_answer(responses[0]),
+                        "selection_strategy": selection_strategy,
+                        "responses": responses[:3],
+                        "first_prediction": extracted_answers[0] if extracted_answers else None,
+                        "selected_prediction": selected_answer,
                         "correct": final_correct,
                     }
                 )
 
-        # Compute metrics
         results["accuracy"] = (
             results["correct"] / results["total"] if results["total"] > 0 else 0
         )
 
-        # Compute Pass@k metrics
         if n_samples > 1:
             results["pass_at_1"] = compute_pass_at_k(results["per_problem_results"], 1)
             results["pass_at_n"] = compute_pass_at_k(
@@ -246,43 +196,18 @@ class VisionR1Evaluator:
             )
             results["majority_vote_accuracy"] = results["accuracy"]
 
-        # Save results
         if output_path:
             save_json(results, output_path)
 
         return results
 
-    def _check_correctness(self, predicted: Optional[str], ground_truth: str) -> bool:
-        """Check if prediction matches ground truth."""
-        if predicted is None:
-            return False
-
-        pred_clean = predicted.strip().lower()
-        gt_clean = ground_truth.strip().lower()
-
-        # Try numeric comparison
-        try:
-            pred_num = float(pred_clean)
-            gt_num = float(gt_clean)
-            return abs(pred_num - gt_num) < 1e-6
-        except (ValueError, TypeError):
-            pass
-
-        # String comparison
-        return pred_clean == gt_clean
-
 
 def analyze_thinking_scaling(results: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Analyze the relationship between thinking length and accuracy.
-
-    Returns statistics for the "Thinking Scaling Law" ablation.
-    """
+    """Analyze the relationship between thinking length and accuracy."""
     thinking_data = results.get("thinking_lengths", [])
     if not thinking_data:
         return {}
 
-    # Bin by token count
     bins = {
         "0-100": {"correct": 0, "total": 0},
         "100-200": {"correct": 0, "total": 0},
@@ -307,7 +232,6 @@ def analyze_thinking_scaling(results: Dict[str, Any]) -> Dict[str, Any]:
         if correct:
             bins[bin_name]["correct"] += 1
 
-    # Compute accuracy per bin
     analysis = {}
     for bin_name, data in bins.items():
         if data["total"] > 0:
@@ -321,62 +245,35 @@ def analyze_thinking_scaling(results: Dict[str, Any]) -> Dict[str, Any]:
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate Vision-R1")
-    parser.add_argument(
-        "--checkpoint", type=str, required=True, help="Path to model checkpoint"
-    )
-    parser.add_argument(
-        "--data_path", type=str, required=True, help="Path to evaluation data"
-    )
-    parser.add_argument(
-        "--output_dir", type=str, default="outputs/eval", help="Output directory"
-    )
-    parser.add_argument(
-        "--n_samples", type=int, default=1, help="Number of samples for Pass@N"
-    )
-    parser.add_argument(
-        "--blind_baseline", action="store_true", help="Run blind baseline evaluation"
-    )
-    parser.add_argument(
-        "--temperature", type=float, default=0.6, help="Sampling temperature"
-    )
-    parser.add_argument(
-        "--max_samples", type=int, default=None, help="Max samples to evaluate"
-    )
+    parser.add_argument("--checkpoint", type=str, required=True, help="Path to model checkpoint")
+    parser.add_argument("--data_path", type=str, required=True, help="Path to evaluation data")
+    parser.add_argument("--output_dir", type=str, default="outputs/eval", help="Output directory")
+    parser.add_argument("--n_samples", type=int, default=1, help="Number of samples for Pass@N")
+    parser.add_argument("--blind_baseline", action="store_true", help="Run blind baseline evaluation")
+    parser.add_argument("--temperature", type=float, default=0.6, help="Sampling temperature")
+    parser.add_argument("--max_samples", type=int, default=None, help="Max samples to evaluate")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     args = parser.parse_args()
 
-    # Setup
     seed_everything(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
     logger = setup_logger("Evaluation", os.path.join(args.output_dir, "eval.log"))
 
     device = get_device()
-    logger.info(f"Using device: {device}")
+    logger.info("Using device: %s", device)
 
-    # Load model
-    logger.info(f"Loading checkpoint: {args.checkpoint}")
-    from peft import PeftModel, PeftConfig
+    logger.info("Loading checkpoint: %s", args.checkpoint)
+    model, processor, device = load_peft_checkpoint(args.checkpoint, device=device)
 
-    peft_config = PeftConfig.from_pretrained(args.checkpoint)
-    model, processor = load_model_and_processor(
-        peft_config.base_model_name_or_path, use_lora=False
-    )
-    model = PeftModel.from_pretrained(model, args.checkpoint)
-    model.to(device)
-
-    # Load dataset
-    DatasetClass = (
-        BlindBaselineDataset if args.blind_baseline else VisualReasoningDataset
-    )
-    dataset = DatasetClass(
+    dataset_class = BlindBaselineDataset if args.blind_baseline else VisualReasoningDataset
+    dataset = dataset_class(
         data_path=args.data_path,
         processor=processor,
         mode="eval",
         max_samples=args.max_samples,
     )
-    logger.info(f"Loaded {len(dataset)} samples")
+    logger.info("Loaded %s samples", len(dataset))
 
-    # Evaluate
     evaluator = VisionR1Evaluator(
         model, processor, device=str(device), temperature=args.temperature
     )
@@ -388,7 +285,9 @@ def main():
     )
 
     logger.info(
-        f"Starting evaluation (n_samples={args.n_samples}, blind={args.blind_baseline})"
+        "Starting evaluation (n_samples=%s, blind=%s)",
+        args.n_samples,
+        args.blind_baseline,
     )
     results = evaluator.evaluate_dataset(
         dataset,
@@ -397,31 +296,36 @@ def main():
         output_path=output_path,
     )
 
-    # Print results
     logger.info("=" * 50)
     logger.info("EVALUATION RESULTS")
     logger.info("=" * 50)
     logger.info(
-        f"Accuracy: {results['accuracy']:.4f} ({results['correct']}/{results['total']})"
+        "Accuracy: %.4f (%s/%s)",
+        results["accuracy"],
+        results["correct"],
+        results["total"],
     )
 
     if args.n_samples > 1:
-        logger.info(f"Pass@1: {results.get('pass_at_1', 0):.4f}")
-        logger.info(f"Pass@{args.n_samples}: {results.get('pass_at_n', 0):.4f}")
+        logger.info("Pass@1: %.4f", results.get("pass_at_1", 0))
+        logger.info("Pass@%s: %.4f", args.n_samples, results.get("pass_at_n", 0))
         logger.info(
-            f"Majority Vote Accuracy: {results.get('majority_vote_accuracy', 0):.4f}"
+            "Majority Vote Accuracy: %.4f",
+            results.get("majority_vote_accuracy", 0),
         )
 
-    # Thinking scaling analysis
     thinking_analysis = analyze_thinking_scaling(results)
     if thinking_analysis:
         logger.info("\nThinking Length vs Accuracy:")
         for bin_name, data in thinking_analysis.items():
             logger.info(
-                f"  {bin_name} tokens: {data['accuracy']:.4f} (n={data['count']})"
+                "  %s tokens: %.4f (n=%s)",
+                bin_name,
+                data["accuracy"],
+                data["count"],
             )
 
-    logger.info(f"\nResults saved to: {output_path}")
+    logger.info("\nResults saved to: %s", output_path)
 
 
 if __name__ == "__main__":

@@ -116,3 +116,5 @@ Thumbs.db
 *.tmp
 *.temp
 gemini_output.txt
+notes/codebase-understanding.md
+notes/improvement-plan.md

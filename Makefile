@@ -63,8 +63,8 @@ eval-blind:
 ablations:
 	python scripts/run_ablations.py \
 		--ablation all \
-		--normal_results outputs/eval/results_normal_n1_*.json \
-		--blind_results outputs/eval/results_blind_n1_*.json \
+		--normal_results "outputs/eval/results_normal_n1_*.json" \
+		--blind_results "outputs/eval/results_blind_n1_*.json" \
 		--sft_results outputs/eval/sft_results.json \
 		--grpo_results outputs/eval/grpo_results.json \
 		--output_dir outputs/ablations
@@ -72,14 +72,14 @@ ablations:
 ablation-blind:
 	python scripts/run_ablations.py \
 		--ablation blind \
-		--normal_results outputs/eval/results_normal_n1_*.json \
-		--blind_results outputs/eval/results_blind_n1_*.json \
+		--normal_results "outputs/eval/results_normal_n1_*.json" \
+		--blind_results "outputs/eval/results_blind_n1_*.json" \
 		--output_dir outputs/ablations
 
 ablation-thinking:
 	python scripts/run_ablations.py \
 		--ablation thinking \
-		--normal_results outputs/eval/results_normal_n1_*.json \
+		--normal_results "outputs/eval/results_normal_n1_*.json" \
 		--output_dir outputs/ablations
 
 # ============================================
@@ -112,10 +112,10 @@ infer-vote:
 # ============================================
 
 test:
-	pytest tests/ -v
+	python -m pytest tests/ -v
 
 test-cov:
-	pytest tests/ -v --cov=src --cov-report=html
+	python -m pytest tests/ -v --cov=src --cov-report=html
 
 lint:
 	flake8 src scripts --max-line-length=100 --ignore=E501,W503
